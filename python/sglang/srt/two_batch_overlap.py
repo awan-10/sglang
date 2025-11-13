@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import dataclasses
 import logging
 from dataclasses import replace
@@ -14,29 +13,24 @@ from sglang.srt.layers.communicator import (
     CommunicateSummableTensorPairFn,
     ScatterMode,
 )
-from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
-from sglang.srt.layers.moe.utils import DeepEPMode
+from sglang.srt.layers.moe.ep_moe.token_dispatcher import DeepEPDispatcher
 from sglang.srt.layers.quantization import deep_gemm_wrapper
 from sglang.srt.managers.schedule_batch import ScheduleBatch, global_server_args_dict
-from sglang.srt.model_executor.forward_batch_info import (
-    ForwardBatch,
-    ForwardMode,
-    compute_position,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.operations import execute_operations, execute_overlapped_operations
 from sglang.srt.operations_strategy import OperationsStrategy
 from sglang.srt.speculative.eagle_utils import EagleDraftInput, EagleVerifyInput
-from sglang.srt.utils import BumpAllocator, get_bool_env_var, is_hip
+from sglang.srt.utils import BumpAllocator, DeepEPMode, get_bool_env_var
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.token_dispatcher import DispatchOutput
-
-_is_hip = is_hip()
+    from sglang.srt.layers.moe.ep_moe.token_dispatcher import DispatchOutput
 
 _tbo_debug = get_bool_env_var("SGLANG_TBO_DEBUG")
 
 logger = logging.getLogger(__name__)
 
+from sglang.srt.layers.afd import afd_is_ffn, get_afd_mirco_batch, get_afd_perspective
+from sglang.srt.layers.afd_type import AFDPerspective
 
 # -------------------------------- Compute Basic Info ---------------------------------------
 
@@ -65,7 +59,7 @@ def compute_split_seq_index(
 ) -> Optional[int]:
     if forward_mode == ForwardMode.EXTEND:
         assert extend_lens is not None
-        return _split_extend_seqs(extend_lens)
+        return _split_array_by_half_sum(extend_lens)
     elif forward_mode.is_target_verify() or forward_mode.is_decode():
         assert token_num_per_seq is not None
         return (num_tokens // token_num_per_seq) // 2
@@ -76,43 +70,7 @@ def compute_split_seq_index(
         raise NotImplementedError()
 
 
-def _is_two_chunk_split_enabled(extend_lens: Sequence[int]) -> bool:
-    if extend_lens is None:
-        return False
-
-    vanilla_split_seq_index = _split_array_by_balanced_sum(extend_lens)
-    left_sum = sum(extend_lens[:vanilla_split_seq_index])
-    overall_sum = sum(extend_lens)
-    threshold = global_server_args_dict["tbo_token_distribution_threshold"]
-    assert threshold <= 0.5, f"{threshold=}"
-    return left_sum < overall_sum * threshold or left_sum > overall_sum * (
-        1 - threshold
-    )
-
-
-def _split_extend_seqs(arr: Sequence[int]) -> int:
-    if _is_two_chunk_split_enabled(arr):
-        return _split_array_by_cum_less_than_half(arr)
-
-    return _split_array_by_balanced_sum(arr)
-
-
-def _split_array_by_cum_less_than_half(arr: Sequence[int]) -> int:
-    left_sum = 0
-    overall_sum = sum(arr)
-    half_sum = overall_sum // 2
-    chosen_index = 0
-
-    for i in range(len(arr)):
-        left_sum += arr[i]
-        if left_sum > half_sum:
-            chosen_index = i
-            break
-
-    return chosen_index
-
-
-def _split_array_by_balanced_sum(arr: Sequence[int]) -> int:
+def _split_array_by_half_sum(arr: Sequence[int]) -> int:
     overall_sum = sum(arr)
     left_sum = 0
     min_diff = float("inf")
@@ -129,34 +87,6 @@ def _split_array_by_balanced_sum(arr: Sequence[int]) -> int:
             break
 
     return best_index
-
-
-def _update_device_and_sum_field_from_cpu_field(
-    batch: ForwardBatch, cpu_field: str, device_field: str, sum_field: str = None
-):
-    cpu_value = getattr(batch, cpu_field, None)
-    old_device_value = getattr(batch, device_field, None)
-    if (
-        cpu_value is None
-        or old_device_value is None
-        or not (isinstance(cpu_value, torch.Tensor) or isinstance(cpu_value, list))
-    ):
-        return
-
-    new_device_value = (
-        cpu_value
-        if isinstance(cpu_value, torch.Tensor)
-        else torch.tensor(cpu_value, dtype=old_device_value.dtype)
-    ).to(device=global_server_args_dict["device"], non_blocking=True)
-    setattr(batch, device_field, new_device_value)
-
-    if sum_field is not None:
-        sum_value = (
-            cpu_value.sum().item()
-            if isinstance(cpu_value, torch.Tensor)
-            else sum(cpu_value)
-        )
-        setattr(batch, sum_field, sum_value)
 
 
 def _compute_mask_offset(seq_index: int, spec_info: Optional[EagleVerifyInput]) -> int:
@@ -252,8 +182,6 @@ def compute_split_token_index(
 ) -> int:
     if forward_mode == ForwardMode.EXTEND:
         assert extend_seq_lens is not None
-        if _is_two_chunk_split_enabled(extend_seq_lens):
-            return sum(extend_seq_lens) // 2
         return sum(extend_seq_lens[:split_seq_index])
     elif forward_mode.is_target_verify() or forward_mode.is_decode():
         assert token_num_per_seq is not None
@@ -384,7 +312,7 @@ class TboDPAttentionPreparer:
                     and not local_batch.forward_mode.is_target_verify()
                 )
                 and enable_deepep_moe
-                and (resolved_deepep_mode == DeepEPMode.LOW_LATENCY)
+                and (resolved_deepep_mode == DeepEPMode.low_latency)
             )
         else:
             self.local_tbo_split_seq_index = 0
@@ -461,15 +389,9 @@ class TboForwardBatchPreparer:
 
         tbo_split_token_index = cls._compute_split_token_index(batch)
 
-        is_enable_two_chunk = (
-            batch.forward_mode == ForwardMode.EXTEND
-            and _is_two_chunk_split_enabled(batch.extend_seq_lens_cpu)
-        )
-
         if _tbo_debug:
             logger.info(
                 f"TboForwardBatchPreparer.prepare "
-                f"is_enable_two_chunk={is_enable_two_chunk} "
                 f"tbo_split_seq_index={batch.tbo_split_seq_index} "
                 f"tbo_split_token_index={tbo_split_token_index} "
                 f"extend_seq_lens={batch.extend_seq_lens_cpu} "
@@ -489,11 +411,7 @@ class TboForwardBatchPreparer:
             start_token_index=0,
             end_token_index=tbo_split_token_index,
             start_seq_index=0,
-            end_seq_index=(
-                batch.tbo_split_seq_index + 1
-                if is_enable_two_chunk
-                else batch.tbo_split_seq_index
-            ),
+            end_seq_index=batch.tbo_split_seq_index,
             output_attn_backend=attn_backend_child_a,
             out_num_token_non_padded=out_num_token_non_padded_a,
         )
@@ -507,78 +425,8 @@ class TboForwardBatchPreparer:
             out_num_token_non_padded=out_num_token_non_padded_b,
         )
 
-        if is_enable_two_chunk:
-            cls.derive_fields_related_to_seq_len_for_two_chunk(
-                batch,
-                child_a=child_a,
-                child_b=child_b,
-                tbo_split_seq_index=batch.tbo_split_seq_index,
-            )
-
         assert batch.tbo_children is None
         batch.tbo_children = [child_a, child_b]
-
-    @classmethod
-    def derive_fields_related_to_seq_len_for_two_chunk(
-        cls,
-        batch: ForwardBatch,
-        *,
-        child_a: ForwardBatch,
-        child_b: ForwardBatch,
-        tbo_split_seq_index: int,
-    ):
-        extend_seq_lens_cpu = batch.extend_seq_lens_cpu
-        overall_seq_lens_sum = sum(extend_seq_lens_cpu)
-        half_seq_lens_sum = overall_seq_lens_sum // 2
-        left_last_seq_token_num = half_seq_lens_sum - sum(
-            extend_seq_lens_cpu[:tbo_split_seq_index]
-        )
-        right_first_seq_token_num = (
-            extend_seq_lens_cpu[tbo_split_seq_index] - left_last_seq_token_num
-        )
-
-        # making deepcopy to be extra safe
-        child_a.extend_seq_lens_cpu = copy.deepcopy(child_a.extend_seq_lens_cpu)
-        child_a.extend_seq_lens_cpu[-1] = left_last_seq_token_num
-        child_b.extend_seq_lens_cpu = copy.deepcopy(child_b.extend_seq_lens_cpu)
-        child_b.extend_seq_lens_cpu[0] = right_first_seq_token_num
-        for child in [child_a, child_b]:
-            _update_device_and_sum_field_from_cpu_field(
-                batch=child,
-                cpu_field="extend_seq_lens_cpu",
-                device_field="extend_seq_lens",
-                sum_field="extend_num_tokens",
-            )
-
-        assert (
-            child_a.extend_num_tokens == half_seq_lens_sum
-        ), f"{child_a.extend_num_tokens=}, {half_seq_lens_sum=}"
-
-        child_a.seq_lens_cpu = copy.deepcopy(child_a.seq_lens_cpu)
-        child_a.seq_lens_cpu[-1] = (
-            child_a.extend_seq_lens_cpu[-1] + child_a.extend_prefix_lens_cpu[-1]
-        )
-        _update_device_and_sum_field_from_cpu_field(
-            batch=child_a,
-            cpu_field="seq_lens_cpu",
-            device_field="seq_lens",
-            sum_field="seq_lens_sum",
-        )
-
-        child_b.extend_prefix_lens_cpu = copy.deepcopy(child_b.extend_prefix_lens_cpu)
-        child_b.extend_prefix_lens_cpu[0] += left_last_seq_token_num
-        _update_device_and_sum_field_from_cpu_field(
-            batch=child_b,
-            cpu_field="extend_prefix_lens_cpu",
-            device_field="extend_prefix_lens",
-            sum_field=None,
-        )
-        _, child_b.extend_start_loc = compute_position(
-            global_server_args_dict["attention_backend"],
-            child_b.extend_prefix_lens,
-            child_b.extend_seq_lens,
-            child_b.extend_num_tokens,
-        )
 
     @classmethod
     def filter_batch(
@@ -621,7 +469,7 @@ class TboForwardBatchPreparer:
             "extend_prefix_lens_cpu",
             "extend_seq_lens_cpu",
             "extend_logprob_start_lens_cpu",
-            "lora_ids",
+            "lora_paths",
         ]:
             old_value = getattr(batch, key)
             if old_value is None:
@@ -663,7 +511,6 @@ class TboForwardBatchPreparer:
             "padded_static_len",
             "mrope_positions",  # only used by qwen2-vl, thus not care
             "split_index",  # for split prefill
-            "orig_seq_lens",  # only used by qwen-1m, thus not care
         ]:
             output_dict[key] = getattr(batch, key)
         if not batch.forward_mode.is_target_verify():
@@ -678,12 +525,16 @@ class TboForwardBatchPreparer:
         # TODO improve, e.g. unify w/ `init_raw`
         if (
             global_server_args_dict["moe_dense_tp_size"] == 1
-            and batch.global_dp_buffer_len is not None
+            and batch.gathered_buffer is not None
         ):
             sum_len = end_token_index - start_token_index
-            global_dp_buffer_len = sum_len
+            gathered_buffer = torch.zeros(
+                (sum_len, batch.gathered_buffer.shape[1]),
+                dtype=batch.gathered_buffer.dtype,
+                device=batch.gathered_buffer.device,
+            )
         else:
-            global_dp_buffer_len = None
+            gathered_buffer = None
 
         output_dict.update(
             dict(
@@ -702,7 +553,7 @@ class TboForwardBatchPreparer:
                 global_num_tokens_gpu=None,
                 global_num_tokens_cpu=None,
                 dp_padding_mode=None,
-                global_dp_buffer_len=global_dp_buffer_len,
+                gathered_buffer=gathered_buffer,
                 global_num_tokens_for_logprob_gpu=None,
                 global_num_tokens_for_logprob_cpu=None,
                 sampling_info=None,
@@ -714,7 +565,6 @@ class TboForwardBatchPreparer:
                 mm_inputs=None,
                 top_logprobs_nums=None,
                 token_ids_logprobs=None,
-                next_token_logits_buffer=None,
             )
         )
 
@@ -771,6 +621,360 @@ def _compute_extend_num_tokens(input_ids, forward_mode: ForwardMode):
         return input_ids.shape[0]
     raise NotImplementedError
 
+class AfdForwardBatchPreparer:
+    """
+    AFD-NOTE: This should be merged into Tbo. Only m == 2 or 3 support now.
+    """
+    @classmethod
+    def prepare(cls, batch: ForwardBatch):
+        # cant be used together with tbo
+
+        if (batch.afd_split_seq_index is None or
+            get_afd_mirco_batch() is None or
+            get_afd_mirco_batch() == 1
+        ):
+            return
+
+        afd_children_num_token_non_padded = (
+            cls.compute_afd_children_num_token_non_padded(batch)
+        )
+        cls.prepare_raw(
+            batch, afd_children_num_token_non_padded=afd_children_num_token_non_padded
+        )
+
+        batch.can_run_afd_overlap = True
+
+    @classmethod
+    def prepare_raw(
+        cls, batch: ForwardBatch, afd_children_num_token_non_padded: torch.Tensor
+    ):
+        from sglang.srt.layers.attention.tbo_backend import AfdAttnBackend
+
+        afd_split_token_index = cls._compute_split_token_index(batch)
+
+        if _tbo_debug:
+            logger.info(
+                f"afdForwardBatchPreparer.prepare "
+                f"afd_split_seq_index={batch.afd_split_seq_index} "
+                f"afd_split_token_index={afd_split_token_index} "
+                f"extend_seq_lens={batch.extend_seq_lens_cpu} "
+                f"bs={batch.batch_size} "
+                f"forward_mode={batch.forward_mode}"
+            )
+
+        m = get_afd_mirco_batch()
+        if m == 2:
+            # skip this, we dont prepare child attn backend
+            assert isinstance(batch.attn_backend, AfdAttnBackend)
+            attn_backend_child_a, attn_backend_child_b = batch.attn_backend.children
+
+            [out_num_token_non_padded_a, out_num_token_non_padded_b] = (
+                afd_children_num_token_non_padded
+            )
+
+            child_a = cls.filter_batch(
+                batch,
+                start_token_index=0,
+                end_token_index=afd_split_token_index[0],
+                start_seq_index=0,
+                end_seq_index=batch.afd_split_seq_index[0],
+                output_attn_backend=attn_backend_child_a,
+                out_num_token_non_padded=out_num_token_non_padded_a,
+            )
+            child_b = cls.filter_batch(
+                batch,
+                start_token_index=afd_split_token_index[0],
+                end_token_index=batch.input_ids.shape[0],
+                start_seq_index=batch.afd_split_seq_index[0],
+                end_seq_index=batch.batch_size,
+                output_attn_backend=attn_backend_child_b,
+                out_num_token_non_padded=out_num_token_non_padded_b,
+            )
+
+            assert batch.afd_children is None
+            batch.afd_children = [child_a, child_b]
+        elif m == 3:
+            assert isinstance(batch.attn_backend, AfdAttnBackend)
+            attn_backend_child_a, attn_backend_child_b, attn_backend_child_c = batch.attn_backend.children
+
+            [out_num_token_non_padded_a, out_num_token_non_padded_b, out_num_token_non_padded_c] = (
+                afd_children_num_token_non_padded
+            )
+
+            child_a = cls.filter_batch(
+                batch,
+                start_token_index=0,
+                end_token_index=afd_split_token_index[0],
+                start_seq_index=0,
+                end_seq_index=batch.afd_split_seq_index[0],
+                output_attn_backend=attn_backend_child_a,
+                out_num_token_non_padded=out_num_token_non_padded_a,
+            )
+            child_b = cls.filter_batch(
+                batch,
+                start_token_index=afd_split_token_index[0],
+                end_token_index=afd_split_token_index[1],
+                start_seq_index=batch.afd_split_seq_index[0],
+                end_seq_index=batch.afd_split_seq_index[1],
+                output_attn_backend=attn_backend_child_b,
+                out_num_token_non_padded=out_num_token_non_padded_b,
+            )
+            child_c = cls.filter_batch(
+                batch,
+                start_token_index=afd_split_token_index[1],
+                end_token_index=batch.input_ids.shape[0],
+                start_seq_index=batch.afd_split_seq_index[1],
+                end_seq_index=batch.batch_size,
+                output_attn_backend=attn_backend_child_c,
+                out_num_token_non_padded=out_num_token_non_padded_c,
+            )
+
+            assert batch.afd_children is None
+            batch.afd_children = [child_a, child_b, child_c]
+        else:
+            raise NotImplementedError
+
+    @classmethod
+    def filter_batch(
+        cls,
+        batch: ForwardBatch,
+        *,
+        start_token_index: int,
+        end_token_index: int,
+        start_seq_index: int,
+        end_seq_index: int,
+        output_attn_backend: AttentionBackend,
+        out_num_token_non_padded: torch.Tensor,
+    ):
+        assert (
+            end_token_index >= start_token_index
+        ), f"{end_token_index=}, {start_token_index=}, batch={batch}"
+        num_tokens = batch.input_ids.shape[0]
+        num_seqs = batch.batch_size
+
+        output_dict = dict()
+
+        # some key should be skipped in ffn (for kvcache)
+        invalid_key_ffn = [
+            "out_cache_loc",
+            "req_pool_indices",
+        ]
+        if afd_is_ffn():
+            for key in invalid_key_ffn:
+                output_dict[key] = None
+
+        def ffn_skip(key):
+            if afd_is_ffn() and key in invalid_key_ffn:
+                return True
+            return False
+
+        for key in [
+            "input_ids",
+            "positions",
+            "out_cache_loc",
+        ]:
+            if ffn_skip(key):
+                continue
+
+            old_value = getattr(batch, key)
+
+            assert (
+                old_value.shape[0] == num_tokens
+            ), f"{key=} {old_value=} {num_tokens=} {batch=}"
+            output_dict[key] = old_value[start_token_index:end_token_index]
+
+        for key in [
+            "req_pool_indices",
+            "seq_lens",
+            "seq_lens_cpu",
+            "extend_seq_lens",
+            "extend_prefix_lens",
+            "extend_start_loc",
+            "extend_prefix_lens_cpu",
+            "extend_seq_lens_cpu",
+            "extend_logprob_start_lens_cpu",
+            "lora_paths",
+        ]:
+            if ffn_skip(key):
+                continue
+
+            old_value = getattr(batch, key)
+            if old_value is None:
+                continue
+            elif batch.forward_mode.is_target_verify() and (
+                key == "extend_seq_lens"
+                or key == "extend_prefix_lens"
+                or key == "extend_start_loc"
+                or key == "extend_prefix_lens_cpu"
+                or key == "extend_seq_lens_cpu"
+                or key == "extend_logprob_start_lens_cpu"
+            ):
+                output_dict[key] = None
+                continue
+            assert (
+                len(old_value) == num_seqs
+            ), f"{key=} {old_value=} {num_seqs=} {batch=}"
+            output_dict[key] = old_value[start_seq_index:end_seq_index]
+
+        spec_info = getattr(batch, "spec_info")
+        output_spec_info = split_spec_info(
+            spec_info=spec_info,
+            start_token_index=start_token_index,
+            end_token_index=end_token_index,
+            start_seq_index=start_seq_index,
+            end_seq_index=end_seq_index,
+        )
+        output_dict["spec_info"] = output_spec_info
+        for key in [
+            "forward_mode",
+            "is_extend_in_batch",
+            "return_logprob",
+            "req_to_token_pool",
+            "token_to_kv_pool",
+            "can_run_dp_cuda_graph",
+            "global_forward_mode",
+            "spec_algorithm",
+            "capture_hidden_mode",
+            "padded_static_len",
+            "mrope_positions",  # only used by qwen2-vl, thus not care
+            "split_index",  # for split prefill
+        ]:
+            if ffn_skip(key):
+                continue
+
+            output_dict[key] = getattr(batch, key)
+        if not batch.forward_mode.is_target_verify():
+            assert (
+                _compute_extend_num_tokens(batch.input_ids, batch.forward_mode)
+                == batch.extend_num_tokens
+            ), f"{batch=}"
+        extend_num_tokens = _compute_extend_num_tokens(
+            output_dict["input_ids"], output_dict["forward_mode"]
+        )
+
+        # TODO improve, e.g. unify w/ `init_raw`
+        if (
+            global_server_args_dict["moe_dense_tp_size"] == 1
+            and batch.gathered_buffer is not None
+        ):
+            sum_len = end_token_index - start_token_index
+            gathered_buffer = torch.zeros(
+                (sum_len, batch.gathered_buffer.shape[1]),
+                dtype=batch.gathered_buffer.dtype,
+                device=batch.gathered_buffer.device,
+            )
+        else:
+            gathered_buffer = None
+
+        output_dict.update(
+            dict(
+                batch_size=end_seq_index - start_seq_index,
+                seq_lens_sum=(
+                    output_dict["seq_lens_cpu"].sum()
+                    if "seq_lens_cpu" in output_dict
+                    else None
+                ),
+                extend_num_tokens=extend_num_tokens,
+                attn_backend=output_attn_backend,
+                num_token_non_padded=out_num_token_non_padded,
+                tbo_split_seq_index=None,
+                tbo_parent_token_range=None,
+                tbo_children=None,
+                afd_split_seq_index=None,
+                afd_parent_token_range=(start_token_index, end_token_index),
+                afd_children=None,
+                global_num_tokens_gpu=None,
+                global_num_tokens_cpu=None,
+                dp_padding_mode=None,
+                gathered_buffer=gathered_buffer,
+                global_num_tokens_for_logprob_gpu=None,
+                global_num_tokens_for_logprob_cpu=None,
+                sampling_info=None,
+                # For logits and logprobs post processing, thus we do not care
+                temp_scaled_logprobs=False,
+                temperature=None,
+                top_p_normalized_logprobs=False,
+                top_p=None,
+                mm_inputs=None,
+                top_logprobs_nums=None,
+                token_ids_logprobs=None,
+            )
+        )
+
+        errors = []
+        for field in dataclasses.fields(ForwardBatch):
+            if getattr(batch, field.name) is not None and field.name not in output_dict:
+                errors.append(
+                    f"Field {field.name} has value, but is not yet supported (value={getattr(batch, field.name)} batch={batch})"
+                )
+        if len(errors) > 0:
+            raise Exception(f"{len(errors)} errors happen:\n" + "\n\n".join(errors))
+
+        return ForwardBatch(**output_dict)
+
+    @classmethod
+    def compute_afd_children_num_token_non_padded(cls, batch: ForwardBatch):
+        return cls.compute_afd_children_num_token_non_padded_raw(
+            afd_split_token_index=cls._compute_split_token_index(batch),
+            num_token_non_padded=len(batch.input_ids),
+        )
+
+    @classmethod
+    def compute_afd_children_num_token_non_padded_raw(
+        cls, afd_split_token_index: List[int], num_token_non_padded: int
+    ):
+        # TODO we may make padding on both sub-batches to make it slightly more balanced
+        m = get_afd_mirco_batch()
+        if m == 2:
+            value_a = min(afd_split_token_index[0], num_token_non_padded)
+            value_b = max(0, num_token_non_padded - afd_split_token_index[0])
+            return torch.tensor([value_a, value_b], dtype=torch.int32).to(
+                device=global_server_args_dict["device"], non_blocking=True
+            )
+        elif m == 3:
+            value_a = afd_split_token_index[0]
+            value_b = afd_split_token_index[1] - afd_split_token_index[0]
+            value_c = num_token_non_padded - afd_split_token_index[1]
+            return torch.tensor([value_a, value_b, value_c], dtype=torch.int32).to(
+                device=global_server_args_dict["device"], non_blocking=True
+            )
+        else:
+            raise NotImplementedError
+
+
+    @classmethod
+    def _compute_split_token_index(cls, batch: ForwardBatch):
+        token_num_per_seq = get_token_num_per_seq(
+            forward_mode=batch.forward_mode, spec_info=batch.spec_info
+        )
+        m = get_afd_mirco_batch()
+        if m == 2:
+            return [compute_split_token_index(
+                split_seq_index=batch.afd_split_seq_index[0],
+                forward_mode=batch.forward_mode,
+                extend_seq_lens=batch.extend_seq_lens_cpu,
+                token_num_per_seq=token_num_per_seq,
+            )]
+        elif m == 3:
+            forward_mode = batch.forward_mode
+            split_seq_index = batch.afd_split_seq_index
+            if forward_mode == ForwardMode.EXTEND:
+                extend_seq_lens = batch.extend_seq_lens_cpu
+                return [
+                    sum(extend_seq_lens[:split_seq_index[0]]),
+                    sum(extend_seq_lens[:split_seq_index[1]])
+                ]
+            elif forward_mode.is_decode():
+                assert token_num_per_seq is not None
+                return [
+                    split_seq_index[0] * token_num_per_seq,
+                    split_seq_index[1] * token_num_per_seq
+                ]
+            else:
+                raise NotImplementedError
+        else:
+            raise NotImplementedError
+
 
 # -------------------------------- Execution ---------------------------------------
 
@@ -820,15 +1024,9 @@ def _model_forward_tbo(
     )
     del inputs
 
-    context = (
-        empty_context()
-        if _is_hip
-        else deep_gemm_wrapper.configure_deep_gemm_num_sms(
-            operations_strategy.deep_gemm_num_sms
-        )
-    )
-
-    with context:
+    with deep_gemm_wrapper.configure_deep_gemm_num_sms(
+        operations_strategy.deep_gemm_num_sms
+    ):
         outputs_arr = execute_overlapped_operations(
             inputs_arr=inputs_arr,
             operations_arr=[operations_strategy.operations] * 2,
