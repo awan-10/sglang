@@ -1,90 +1,8 @@
-# How to run AFD
-
-> Note: This is only a primitive demo for now, with lots of workarounds and perhaps some bugs. We will keep working on it.
-
-2 choices are provided:
-
-* AFD with ZMQ: Easy to deploy. Poor performance.
-* AFD with StepMesh: Better performance.
-
-## Quick Start: Run with ZMQ
-
-Download this branch and install it.
-([Install SGLang](https://docs.sglang.ai/get_started/install.html))
-
-Example:
-
-Attn
-```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-# Address of ffn scheduler, necessary for inter-node AFD, default is 127.0.0.1
-export AFD_SCHED_HOST=<ffn_ip>
-
-# 2 new options for AFD
-# --afd-perspective <attn/ffn>
-# --afd-mirco-batch <1/2/3>: Micro batch number for overlap, only 1,2,3 are supported now.
-python -m sglang.launch_server --model-path <Qwen3-moe model> --disable-overlap-schedule --disable-cuda-graph --afd-perspective attn --afd-mirco-batch 3
-```
-
-FFN
-```bash
-export CUDA_VISIBLE_DEVICES=4,5,6,7
-export AFD_SCHED_HOST=<ffn_ip>
-
-python -m sglang.launch_server --model-path <Qwen3-moe model> --disable-overlap-schedule --disable-cuda-graph --port <port> --skip-server-warmup --watchdog-timeout 3600 --afd-perspective ffn --afd-mirco-batch 3
-```
-
-Note:
-* Some un-supported features should be disabled explicitly, such as cudagraph, overlap schedule.
-* Some ports are hardcoded in AFD implementation including `4000x`, `5000x`, and `65300`. Please avoid using them again.
-
-## Run with StepMesh
-
-Setup StepMesh besides SGLang.
-([StepMesh README](https://github.com/stepfun-ai/StepMesh?tab=readme-ov-file#build))
-
-Example:
-
-Attn
-```bash
-export CUDA_VISIBLE_DEVICES=0,1,2,3
-export AFD_SCHED_HOST=<ffn_ip>
-
-# RDMA NIC such as "bond0", this will enable StepMesh
-export MLC_INTERFACE=<nic_name>
-# StepMesh root ip, should be same with attn and ffn
-export DMLC_PS_ROOT_URI=<root_ip>
-# Node number of ffn
-export DMLC_NUM_SERVER=1
-# Node number of attn
-export DMLC_NUM_WORKER=1
-# GPU number
-export DMLC_GROUP_SIZE=1
-
-python -m sglang.launch_server --model-path <Qwen3-moe model> --disable-overlap-schedule --disable-cuda-graph --afd-perspective attn --afd-mirco-batch 3
-```
-
-FFN
-```bash
-export CUDA_VISIBLE_DEVICES=4,5,6,7
-export AFD_SCHED_HOST=<ffn_ip>
-
-export MLC_INTERFACE=<nic_name>
-export DMLC_PS_ROOT_URI=<root_ip>
-export DMLC_NUM_SERVER=1
-export DMLC_NUM_WORKER=1
-export DMLC_GROUP_SIZE=1
-
-python -m sglang.launch_server --model-path <Qwen3-moe model> --disable-overlap-schedule --disable-cuda-graph --port <port> --skip-server-warmup --watchdog-timeout 3600 --afd-perspective ffn --afd-mirco-batch 3
-```
-
----
-
 <div align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="logo" width="400" margin="10px"></img>
 
 [![PyPI](https://img.shields.io/pypi/v/sglang)](https://pypi.org/project/sglang)
-![PyPI - Downloads](https://img.shields.io/pypi/dm/sglang)
+![PyPI - Downloads](https://static.pepy.tech/badge/sglang?period=month)
 [![license](https://img.shields.io/github/license/sgl-project/sglang.svg)](https://github.com/sgl-project/sglang/tree/main/LICENSE)
 [![issue resolution](https://img.shields.io/github/issues-closed-raw/sgl-project/sglang)](https://github.com/sgl-project/sglang/issues)
 [![open issues](https://img.shields.io/github/issues-raw/sgl-project/sglang)](https://github.com/sgl-project/sglang/issues)
@@ -98,17 +16,17 @@ python -m sglang.launch_server --model-path <Qwen3-moe model> --disable-overlap-
 | [**Documentation**](https://docs.sglang.ai/)
 | [**Join Slack**](https://slack.sglang.ai/)
 | [**Join Bi-Weekly Development Meeting**](https://meeting.sglang.ai/)
-| [**Roadmap**](https://github.com/sgl-project/sglang/issues/4042)
+| [**Roadmap**](https://github.com/sgl-project/sglang/issues/7736)
 | [**Slides**](https://github.com/sgl-project/sgl-learning-materials?tab=readme-ov-file#slides) |
 
 ## News
+- [2025/08] 🔥 SGLang provides day-0 support for OpenAI gpt-oss model ([instructions](https://github.com/sgl-project/sglang/issues/8833))
 - [2025/06] 🔥 SGLang, the high-performance serving infrastructure powering trillions of tokens daily, has been awarded the third batch of the Open Source AI Grant by a16z ([a16z blog](https://a16z.com/advancing-open-source-ai-through-benchmarks-and-bold-experimentation/)).
 - [2025/06] 🔥 Deploying DeepSeek on GB200 NVL72 with PD and Large Scale EP (Part I): 2.7x Higher Decoding Throughput ([blog](https://lmsys.org/blog/2025-06-16-gb200-part-1/)).
 - [2025/05] 🔥 Deploying DeepSeek with PD Disaggregation and Large-scale Expert Parallelism on 96 H100 GPUs ([blog](https://lmsys.org/blog/2025-05-05-large-scale-ep/)).
 - [2025/03] Supercharge DeepSeek-R1 Inference on AMD Instinct MI300X ([AMD blog](https://rocm.blogs.amd.com/artificial-intelligence/DeepSeekR1-Part2/README.html))
 - [2025/03] SGLang Joins PyTorch Ecosystem: Efficient LLM Serving Engine ([PyTorch blog](https://pytorch.org/blog/sglang-joins-pytorch/))
 - [2024/12] v0.4 Release: Zero-Overhead Batch Scheduler, Cache-Aware Load Balancer, Faster Structured Outputs ([blog](https://lmsys.org/blog/2024-12-04-sglang-v0-4/)).
-- [2024/07] v0.2 Release: Faster Llama3 Serving with SGLang Runtime (vs. TensorRT-LLM, vLLM) ([blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/)).
 
 <details>
 <summary>More</summary>
@@ -117,6 +35,7 @@ python -m sglang.launch_server --model-path <Qwen3-moe model> --disable-overlap-
 - [2025/01] SGLang provides day one support for DeepSeek V3/R1 models on NVIDIA and AMD GPUs with DeepSeek-specific optimizations. ([instructions](https://github.com/sgl-project/sglang/tree/main/benchmark/deepseek_v3), [AMD blog](https://www.amd.com/en/developer/resources/technical-articles/amd-instinct-gpus-power-deepseek-v3-revolutionizing-ai-development-with-sglang.html), [10+ other companies](https://x.com/lmsysorg/status/1887262321636221412))
 - [2024/10] The First SGLang Online Meetup ([slides](https://github.com/sgl-project/sgl-learning-materials?tab=readme-ov-file#the-first-sglang-online-meetup)).
 - [2024/09] v0.3 Release: 7x Faster DeepSeek MLA, 1.5x Faster torch.compile, Multi-Image/Video LLaVA-OneVision ([blog](https://lmsys.org/blog/2024-09-04-sglang-v0-3/)).
+- [2024/07] v0.2 Release: Faster Llama3 Serving with SGLang Runtime (vs. TensorRT-LLM, vLLM) ([blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/)).
 - [2024/02] SGLang enables **3x faster JSON decoding** with compressed finite state machine ([blog](https://lmsys.org/blog/2024-02-05-compressed-fsm/)).
 - [2024/01] SGLang provides up to **5x faster inference** with RadixAttention ([blog](https://lmsys.org/blog/2024-01-17-sglang/)).
 - [2024/01] SGLang powers the serving of the official **LLaVA v1.6** release demo ([usage](https://github.com/haotian-liu/LLaVA?tab=readme-ov-file#demo)).
@@ -128,17 +47,17 @@ SGLang is a fast serving framework for large language models and vision language
 It makes your interaction with models faster and more controllable by co-designing the backend runtime and frontend language.
 The core features include:
 
-- **Fast Backend Runtime**: Provides efficient serving with RadixAttention for prefix caching, zero-overhead CPU scheduler, prefill-decode disaggregation, speculative decoding, continuous batching, paged attention, tensor parallelism, pipeline parallelism, expert parallelism, structured outputs, chunked prefill, quantization (FP8/INT4/AWQ/GPTQ), and multi-lora batching.
+- **Fast Backend Runtime**: Provides efficient serving with RadixAttention for prefix caching, zero-overhead CPU scheduler, prefill-decode disaggregation, speculative decoding, continuous batching, paged attention, tensor/pipeline/expert/data parallelism, structured outputs, chunked prefill, quantization (FP4/FP8/INT4/AWQ/GPTQ), and multi-lora batching.
 - **Flexible Frontend Language**: Offers an intuitive interface for programming LLM applications, including chained generation calls, advanced prompting, control flow, multi-modal inputs, parallelism, and external interactions.
-- **Extensive Model Support**: Supports a wide range of generative models (Llama, Gemma, Mistral, Qwen, DeepSeek, LLaVA, etc.), embedding models (e5-mistral, gte, mcdse) and reward models (Skywork), with easy extensibility for integrating new models.
-- **Active Community**: SGLang is open-source and backed by an active community with industry adoption.
+- **Extensive Model Support**: Supports a wide range of generative models (Llama, Qwen, DeepSeek, Kimi, GPT, Gemma, Mistral, etc.), embedding models (e5-mistral, gte, mcdse) and reward models (Skywork), with easy extensibility for integrating new models.
+- **Active Community**: SGLang is open-source and backed by an active community with wide industry adoption.
 
 ## Getting Started
-- [Install SGLang](https://docs.sglang.ai/start/install.html)
-- [Quick Start](https://docs.sglang.ai/backend/send_request.html)
-- [Backend Tutorial](https://docs.sglang.ai/backend/openai_api_completions.html)
-- [Frontend Tutorial](https://docs.sglang.ai/frontend/frontend.html)
-- [Contribution Guide](https://docs.sglang.ai/references/contribution_guide.html)
+- [Install SGLang](https://docs.sglang.ai/get_started/install.html)
+- [Quick Start](https://docs.sglang.ai/basic_usage/send_request.html)
+- [Backend Tutorial](https://docs.sglang.ai/basic_usage/openai_api_completions.html)
+- [Frontend Tutorial](https://docs.sglang.ai/references/frontend/frontend_tutorial.html)
+- [Contribution Guide](https://docs.sglang.ai/developer_guide/contribution_guide.html)
 
 ## Benchmark and Performance
 Learn more in the release blogs: [v0.2 blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/), [v0.3 blog](https://lmsys.org/blog/2024-09-04-sglang-v0-3/), [v0.4 blog](https://lmsys.org/blog/2024-12-04-sglang-v0-4/), [Large-scale expert parallelism](https://lmsys.org/blog/2025-05-05-large-scale-ep/).
